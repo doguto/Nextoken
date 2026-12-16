@@ -51,6 +51,9 @@ try
                 Console.WriteLine($"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms");
             }
             return 0;
+        case ["phrases", var phraseCases, var phraseOutput]:
+            using (var model = Open()) Evaluation.Phrases(new(model, TokenIndex.Load(files.Index)), phraseCases, phraseOutput);
+            return 0;
         case ["eval", var cases, var output]:
             using (var model = Open())
                 Evaluation.Run(new(model, TokenIndex.Load(files.Index)), cases, output, int.Parse(options.GetValueOrDefault("sentences") ?? "3"), int.Parse(options.GetValueOrDefault("skip") ?? "1"),

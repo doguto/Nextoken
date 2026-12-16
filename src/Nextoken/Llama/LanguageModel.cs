@@ -27,7 +27,7 @@ internal sealed unsafe class LanguageModel : IDisposable
         cp.Ctx = (uint)contextSize;
         cp.Batch = cp.Ubatch = BatchSize;
         cp.SeqMax = (uint)sequences;
-        cp.OutputsMax = (uint)sequences;
+        cp.OutputsMax = BatchSize;
         cp.Threads = cp.ThreadsBatch = threads;
         // 系列 (候補) ごとに前の文章を複製せず、共有する
         cp.KvUnified = 1;

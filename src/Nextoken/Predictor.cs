@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Nextoken.Llama;
 using Nextoken.Readings;
 
@@ -48,11 +49,16 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
 
     /// <param name="reading">打ちかけの読み (ひらがな)。空なら、前の文章の計算だけを先に済ませる。</param>
     /// <param name="cancelled">新しい依頼が来たか。true になったら途中でやめて null を返す。</param>
-    public IReadOnlyList<Prediction>? Predict(string context, string reading, PredictOptions options, Func<bool>? cancelled = null)
+    /// <param name="phrases">IME が覚えている、読みが reading で始まる語句。</param>
+    public IReadOnlyList<Prediction>? Predict(string context, string reading, PredictOptions options, Func<bool>? cancelled = null, IReadOnlyList<Phrase>? phrases = null)
     {
         if (!Prepare(_window.Next(context), cancelled)) return null;
         if (reading.Length == 0) return [];
-        return Search(reading, options, cancelled) is { } nodes ? Choose(nodes, reading, options) : null;
+        // 手がかりの無い予測は、ほとんど当たらない。覚えている語句だけにする
+        if ((string.IsNullOrWhiteSpace(context) ? [] : Search(reading, options, cancelled)) is not { } nodes) return null;
+        if (phrases is not { Count: > 0 }) return Choose(nodes, reading, options);
+        if (cancelled?.Invoke() == true) return null;
+        return Choose(nodes, reading, options, Suit(phrases, reading, options));
     }
 
     /// <summary>前の文章を計算しておく。前回と同じ先頭は計算し直さない。</summary>
@@ -163,18 +169,39 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     /// 読みごとに確率をまとめて、下限に届く一番長い読みを選ぶ。書き方やトークンの切れ目が違うだけの続き (方が・ほうが) で確率が割れて、どれも下限に届かないのを防ぐ。
     /// 出す文字は、その読みの中で一番確率の高いもの。
     /// </summary>
-    internal static List<Prediction> Choose(List<Node> nodes, string typed, PredictOptions options)
+    /// <param name="phrases">IME が覚えている語句のうち、前の文章に合うもの。</param>
+    internal static List<Prediction> Choose(List<Node> nodes, string typed, PredictOptions options, List<Prediction>? phrases = null)
     {
         var readings = Confidences(nodes, typed, options);
         var chosen = new List<Prediction>();
-        while (chosen.Count < Math.Clamp(options.Count, 1, MaxCount) && readings.Count > 0)
+        while (chosen.Count < Math.Clamp(options.Count, 1, MaxCount) && (readings.Count > 0 || phrases is { Count: > 0 }))
         {
-            var best = chosen.Count == 0 ? readings.MaxBy(r => (r.Full.Length, r.Prediction.Confidence)) : readings.MaxBy(r => (r.Prediction.Confidence, r.Full.Length));
-            chosen.Add(best.Prediction);
+            (string Full, Prediction Prediction)? best = readings.Count == 0 ? null
+                : chosen.Count == 0 ? readings.MaxBy(r => (r.Full.Length, r.Prediction.Confidence)) : readings.MaxBy(r => (r.Prediction.Confidence, r.Full.Length));
+            if (phrases?.MaxBy(p => p.Confidence) is { } phrase && (best is not { } b ||
+                (Related(b.Full, phrase.Reading) ? phrase.Reading.Length > b.Full.Length : phrase.Confidence > b.Prediction.Confidence))) best = (phrase.Reading, phrase);
+            var (full, prediction) = best!.Value;
+            chosen.Add(prediction);
             // 選んだものの途中や続きは、別の候補にしない
-            readings.RemoveAll(r => r.Full.StartsWith(best.Full, StringComparison.Ordinal) || best.Full.StartsWith(r.Full, StringComparison.Ordinal));
+            readings.RemoveAll(r => Related(r.Full, full));
+            phrases?.RemoveAll(p => Related(p.Reading, full));
         }
         return chosen;
+    }
+
+    private static bool Related(string a, string b) => a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);
+
+    /// <summary>
+    /// 覚えている語句のうち、前の文章に合うもの。モデルが見込む確率だけだと自分の言い回しは低く出るので、確定した回数と合わせて、実際に当たる割合に直す。
+    /// 係数は、同じ人が書き続けた状況をまねた 2,058 か所で決めた (ロジスティック回帰)。
+    /// </summary>
+    private List<Prediction> Suit(IReadOnlyList<Phrase> phrases, string typed, PredictOptions options)
+    {
+        var usable = phrases.Where(p => p.Text.Length > 0 && p.Text.Length <= options.MaxLength && p.Reading.StartsWith(typed, StringComparison.Ordinal) && p.Reading.Length - typed.Length >= options.MinSaving)
+            .Take(MaxPhrases).ToList();
+        var fits = Fit([.. usable.Select(p => p.Text)], typed);
+        return [.. usable.Zip(fits, (p, f) => new Prediction(p.Text, p.Reading, (float)(1 / (1 + Math.Exp(-(0.18 * f.Constrained + 0.43 * f.Free + 0.34 * Math.Log(Math.Max(1, p.Count)) + 0.78))))))
+            .Where(p => p.Confidence >= options.MinConfidence)];
     }
 
     private static List<(string Full, Prediction Prediction)> Confidences(List<Node> nodes, string typed, PredictOptions options)
@@ -193,6 +220,72 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
             if (shown is not null) result.Add((full, new(shown.Key, shown.First().Known, Math.Min(1, confidence))));
         }
         return result;
+    }
+
+    /// <summary>IME が覚えている語句を、今の文章でモデルが見込む確率。</summary>
+    /// <param name="Constrained">打った読みに合うものの中での、読みを使い切るまでの確率 (対数)。</param>
+    /// <param name="Free">その先の確率 (対数)。</param>
+    internal readonly record struct PhraseFit(double Constrained, double Free, int ConstrainedTokens, int FreeTokens);
+
+    /// <summary>1 回に見る語句の数。</summary>
+    private const int MaxPhrases = 3;
+
+    /// <summary>語句 1 つに使うトークンの上限。長い語句は、先頭だけで見る。</summary>
+    private const int MaxPhraseTokens = 8;
+
+    /// <summary>前の文章を流した後に呼ぶ。語句のトークンは分かっているので、全部まとめて 1 回で流す。</summary>
+    internal List<PhraseFit> Fit(IReadOnlyList<string> phrases, string typed)
+    {
+        var tokens = phrases.Select(p => _tokenizer.Encode(p).Skip(1).SkipWhile(t => index.Pieces[t] == "▁").Take(MaxPhraseTokens).ToList()).ToList();
+        var feeds = new List<Feed>();
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            model.Fork(ContextSequence, ContextSequence + 1 + i);
+            for (var j = 0; j < tokens[i].Count - 1; j++) feeds.Add(new(tokens[i][j], _context.Count + j, ContextSequence + 1 + i, true));
+        }
+        try
+        {
+            var logits = feeds.Count > 0 ? model.Decode(CollectionsMarshal.AsSpan(feeds)) : [];
+            var at = 0;
+            var result = new List<PhraseFit>();
+            foreach (var phrase in tokens)
+            {
+                IReadOnlyList<ReadingState>? states = [new(typed, "", "")];
+                var (constrained, free, constrainedTokens, freeTokens) = (0.0, 0.0, 0, 0);
+                for (var j = 0; j < phrase.Count; j++)
+                {
+                    var x = j == 0 ? _contextLogits : logits[at + j - 1];
+                    if (states is null)
+                    {
+                        free += Math.Log(Math.Max(Probability(x, phrase[j]), 1e-12));
+                        freeTokens++;
+                        continue;
+                    }
+                    var (probability, next) = Match(x, states, phrase[j]);
+                    constrained += Math.Log(Math.Max(probability, 1e-12));
+                    constrainedTokens++;
+                    states = next;
+                }
+                at += Math.Max(0, phrase.Count - 1);
+                result.Add(new(constrained, free, constrainedTokens, freeTokens));
+            }
+            return result;
+        }
+        finally
+        {
+            for (var i = 0; i < tokens.Count; i++) model.Remove(ContextSequence + 1 + i, 0);
+        }
+    }
+
+    /// <summary>読みで縛ったときに token を選ぶ確率と、その後の読み (使い切ったか、索引に無い読み方なら null)。</summary>
+    private (double Probability, IReadOnlyList<ReadingState>? Next) Match(float[] logits, IReadOnlyList<ReadingState> states, int token)
+    {
+        var allowed = index.Step(states);
+        var top = allowed.Count == 0 ? logits[token] : Math.Max(logits[token], allowed.Max(x => logits[x.Key] + x.Value.Max(s => s.Weight)));
+        var sum = allowed.Sum(x => Math.Exp(logits[x.Key] + x.Value.Max(s => s.Weight) - top));
+        if (!allowed.TryGetValue(token, out var next)) return (Math.Exp(logits[token] - top) / (sum + Math.Exp(logits[token] - top)), null);
+        var probability = states.All(s => s.Surface.Length > 0) ? Probability(logits, token) : Math.Exp(logits[token] + next.Max(s => s.Weight) - top) / sum;
+        return (probability, next.Any(s => s.Done) ? null : next);
     }
 
     /// <summary>評価用: 下限に届く読みを、短い順に全部返す。</summary>

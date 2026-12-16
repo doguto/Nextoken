@@ -29,7 +29,7 @@ internal sealed class Server(Predictor predictor)
         while (Next() is { } request)
         {
             var options = new PredictOptions(request.Count, request.MinConfidence);
-            if (predictor.Predict(request.Context, request.Reading, options, () => _superseded) is { } predictions)
+            if (predictor.Predict(request.Context, request.Reading, options, () => _superseded, request.Phrases) is { } predictions)
                 writer.WriteLine(JsonSerializer.Serialize(new Response(request.Id, predictions), Json.Response));
         }
     }

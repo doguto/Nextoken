@@ -59,6 +59,10 @@ Equal("方が:0.55", Choose(1, kanji, kana), "書き方が違うだけなら、�
 Equal("方が:0.55", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.2f)), "続きの確率は二重に数えない");
 Equal("ほうがいい:0.45", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.22f), Node(kana, "ほうがいい", "ほうがいい", 0.23f)), "下限に届く一番長い読み");
 Equal("", Choose(1, kanji), "下限に届かない");
+string With(params Prediction[] phrases) => string.Join(" ", Predictor.Choose([kanji, kana], "ほ", new(1, 0.4f), [.. phrases]).Select(p => p.Text));
+Equal("星が", With(new Prediction("星が", "ほしが", 0.6f)), "覚えている語句の方が確かなら、それを出す");
+Equal("方が", With(new Prediction("星が", "ほしが", 0.5f)), "モデルの予測の方が確か");
+Equal("方が早い", With(new Prediction("方が早い", "ほうがはやい", 0.45f)), "予測の続きになる語句なら、長い方");
 
 // 前の文章の範囲
 var window = new ContextWindow();

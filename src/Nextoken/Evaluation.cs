@@ -49,6 +49,52 @@ internal static class Evaluation
         Report("続けて打ったとき  ", next);
     }
 
+    /// <param name="cases">[{ ctx, read, phrases: [語句] }]。</param>
+    public static void Phrases(Predictor predictor, string cases, string output)
+    {
+        using var json = JsonDocument.Parse(File.ReadAllBytes(cases));
+        using var stream = File.Create(output);
+        using var w = new Utf8JsonWriter(stream);
+        var (search, fit) = (new List<double>(), new List<double>());
+        w.WriteStartArray();
+        foreach (var x in json.RootElement.EnumerateArray())
+        {
+            var reading = x.GetProperty("read").GetString()!;
+            predictor.Predict(x.GetProperty("ctx").GetString()!, "", new());
+            var started = Stopwatch.GetTimestamp();
+            var lm = predictor.Trace(x.GetProperty("ctx").GetString()!, reading, new(MinConfidence: 0.2f));
+            search.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            started = Stopwatch.GetTimestamp();
+            var fits = predictor.Fit([.. x.GetProperty("phrases").EnumerateArray().Select(p => p.GetString()!)], reading);
+            fit.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            w.WriteStartObject();
+            w.WriteStartArray("lm");
+            foreach (var p in lm)
+            {
+                w.WriteStartArray();
+                w.WriteStringValue(p.Text);
+                w.WriteNumberValue(Math.Round(p.Confidence, 4));
+                w.WriteEndArray();
+            }
+            w.WriteEndArray();
+            w.WriteStartArray("fit");
+            foreach (var f in fits)
+            {
+                w.WriteStartArray();
+                w.WriteNumberValue(Math.Round(f.Constrained, 3));
+                w.WriteNumberValue(Math.Round(f.Free, 3));
+                w.WriteNumberValue(f.ConstrainedTokens);
+                w.WriteNumberValue(f.FreeTokens);
+                w.WriteEndArray();
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        Report("探す", search);
+        Report("語句", fit);
+    }
+
     private static void Report(string name, List<double> times)
     {
         if (times.Count == 0) return;
