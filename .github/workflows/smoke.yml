@@ -1,0 +1,36 @@
+name: smoke
+on:
+  push:
+    branches: [windows-smoke]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - run: ./setup.sh
+        shell: bash
+      - name: serve
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $i = [Diagnostics.ProcessStartInfo]::new("$pwd/publish/nextoken.exe"); $i.ArgumentList.Add('serve')
+          $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+          $i.RedirectStandardInput = $i.RedirectStandardOutput = $i.RedirectStandardError = $true
+          $i.StandardInputEncoding = [Text.UTF8Encoding]::new($false); $i.StandardOutputEncoding = $i.StandardErrorEncoding = [Text.Encoding]::UTF8
+          $p = [Diagnostics.Process]::Start($i); $err = $p.StandardError.ReadToEndAsync()
+          $lines = @()
+          function Read { $t = $p.StandardOutput.ReadLineAsync(); if ($t.Wait(60000)) { $t.Result } else { '(60 秒たっても応答なし)' } }
+          $lines += "ready: $(Read)"
+          $n = 0
+          foreach ($r in 'よろ','お','おせ','きょ','あり') { foreach ($c in '', 'お世話になっております。明日の会議は10時からです。') {
+            $n++; $s = [Diagnostics.Stopwatch]::StartNew()
+            $p.StandardInput.Write((@{ id = $n; context = $c; reading = $r; count = 1; minConfidence = 0.4 } | ConvertTo-Json -Compress) + "`n"); $p.StandardInput.Flush()
+            $lines += "$r [$($c.Length)] $(Read) $($s.ElapsedMilliseconds)ms" } }
+          $lines += "mem $([int]($p.WorkingSet64/1MB))MB"; $p.StandardInput.Close(); $lines += "exit $($p.WaitForExit(5000)) $($p.ExitCode)"; $lines += "stderr: $($err.Result)"
+          $lines | ForEach-Object { "::notice::$_" }
