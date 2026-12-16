@@ -72,5 +72,5 @@ LanguageModel Open()
     Native.Load(files.Llama);
     // 全部のコアを使うと、入力先のアプリが引っかかる
     var threads = options.TryGetValue("threads", out var t) ? int.Parse(t) : Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
-    return new(files.Model, contextSize: 1024, sequences: Predictor.MaxCount + 1, threads);
+    return new(files.Model, contextSize: 1024, sequences: Predictor.Sequences, threads);
 }

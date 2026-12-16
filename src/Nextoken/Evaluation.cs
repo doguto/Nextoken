@@ -32,7 +32,7 @@ internal static class Evaluation
                 var tokens = predictor.Trace(context, reading[..n], new(MinConfidence: minConfidence));
                 (n == 1 ? first : next).Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 w.WriteStartArray(n.ToString());
-                foreach (var (text, probability) in tokens)
+                foreach (var (text, _, probability) in tokens)
                 {
                     w.WriteStartArray();
                     w.WriteStringValue(text);

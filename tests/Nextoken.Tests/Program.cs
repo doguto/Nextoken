@@ -51,6 +51,15 @@ Equal("かくにん", loaded.ReadingOf(5), "保存して読む: 読み");
 Equal("1 6 4 3", string.Join(" ", new Tokenizer(index).Encode("今日は")), "丸ごとのトークンを使う");
 Equal("1 6 7", string.Join(" ", new Tokenizer(index).Encode("A")), "語彙に無い文字はバイトに分ける");
 
+// 読みごとに確率をまとめて選ぶ
+Predictor.Node Node(Predictor.Node? parent, string written, string reading, float probability) => new(parent, 0, 0, null, written, reading, reading, probability);
+var (kanji, kana) = (Node(null, "方が", "ほうが", 0.3f), Node(null, "ほうが", "ほうが", 0.25f));
+string Choose(int count, params Predictor.Node[] nodes) => string.Join(" ", Predictor.Choose([.. nodes], "ほ", new(count, 0.4f)).Select(p => $"{p.Text}:{p.Confidence:F2}"));
+Equal("方が:0.55", Choose(1, kanji, kana), "書き方が違うだけなら、確率をまとめて、高い方の書き方で出す");
+Equal("方が:0.55", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.2f)), "続きの確率は二重に数えない");
+Equal("ほうがいい:0.45", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.22f), Node(kana, "ほうがいい", "ほうがいい", 0.23f)), "下限に届く一番長い読み");
+Equal("", Choose(1, kanji), "下限に届かない");
+
 // 前の文章の範囲
 var window = new ContextWindow();
 var text = string.Concat(Enumerable.Range(1, 12).Select(i => $"これは{i}番目の文です。"));

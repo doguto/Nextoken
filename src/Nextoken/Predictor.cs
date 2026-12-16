@@ -19,27 +19,31 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     public const int MaxCount = 5;
     /// <summary>1 つの予測のトークン数の上限。</summary>
     private const int MaxTokens = 9;
+    /// <summary>同時に伸ばす続きの数。</summary>
+    private const int Width = 4;
+    /// <summary>1 本から先へ枝分かれさせる数。</summary>
+    private const int Branches = 8;
+    /// <summary>下限のこの割合より確率の低い続きは伸ばさない。</summary>
+    private const float MinShare = 0.1f;
+    /// <summary>モデルに要る系列の数。</summary>
+    public const int Sequences = 1 + Width * 2;
     /// <summary>前の文章を置く系列。候補は 1 番から。</summary>
     private const int ContextSequence = 0;
+
+    private static readonly System.Buffers.SearchValues<char> SentenceEnds = System.Buffers.SearchValues.Create("。、！？!?\n」』）)");
 
     private readonly Tokenizer _tokenizer = new(index);
     private readonly ContextWindow _window = new();
     private List<int> _context = [];
     private float[] _contextLogits = [];
 
-    /// <summary>途中の 1 候補。</summary>
-    private sealed class Candidate(int sequence, IReadOnlyList<ReadingState> states, float[] logits)
+    /// <summary>続きの 1 つ。Full は読み (分からないトークンは文字のまま)、Known は最初から分かっている所までの読み。</summary>
+    internal sealed record Node(Node? Parent, int Token, int Sequence, IReadOnlyList<ReadingState>? States, string Text, string Full, string Known, float Probability)
     {
-        public readonly int Sequence = sequence;
-        public IReadOnlyList<ReadingState> States = states;
-        public float[] Logits = logits;
-        public readonly List<(int Token, float Probability)> Tokens = [];
-        public int Length;
-        public float Confidence = 1;
-        /// <summary>打った読みを使い切ったトークン数 (まだなら 0) と、そのときに先まで分かっていた読み。</summary>
-        public int DoneAt;
-        public string Tail = "";
-        public bool Finished;
+        /// <summary>打った読みを使い切ったか。</summary>
+        public bool Done => States is null;
+        public bool Readable { get; init; } = true;
+        public bool Ended { get; init; }
     }
 
     /// <param name="reading">打ちかけの読み (ひらがな)。空なら、前の文章の計算だけを先に済ませる。</param>
@@ -48,13 +52,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     {
         if (!Prepare(_window.Next(context), cancelled)) return null;
         if (reading.Length == 0) return [];
-        var candidates = Generate(reading, options, cancelled);
-        if (candidates is null) return null;
-        var predictions = new List<Prediction>();
-        foreach (var c in candidates)
-            if (Cut(c, reading, options) is { } p && !predictions.Any(q => q.Text == p.Text)) predictions.Add(p);
-        predictions.Sort((a, b) => b.Confidence.CompareTo(a.Confidence));
-        return predictions;
+        return Search(reading, options, cancelled) is { } nodes ? Choose(nodes, reading, options) : null;
     }
 
     /// <summary>前の文章を計算しておく。前回と同じ先頭は計算し直さない。</summary>
@@ -62,7 +60,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     {
         var tokens = _tokenizer.Encode(context);
         // 候補の分の空きを残す。文の数は呼ぶ側が決めるので、ここでは溢れるときだけ古い方を捨てる
-        var limit = model.ContextSize - MaxCount * MaxTokens;
+        var limit = model.ContextSize - Width * 2 * MaxTokens;
         if (tokens.Count > limit) tokens = [tokens[0], .. tokens[^(limit / 2)..]];
         var same = 0;
         while (same < Math.Min(tokens.Count, _context.Count) && tokens[same] == _context[same]) same++;
@@ -86,104 +84,122 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
         return true;
     }
 
-    private List<Candidate>? Generate(string reading, PredictOptions options, Func<bool>? cancelled)
+    /// <summary>確率の高い続きを Width 本まで同時に伸ばし、途中で見つけた、打った読みを使い切ったものを全部返す。</summary>
+    private List<Node>? Search(string reading, PredictOptions options, Func<bool>? cancelled)
+    {
+        try
+        {
+            return Extend(reading, options, cancelled);
+        }
+        finally
+        {
+            // 残しておくと、前の文章が変わっても古い分が空かず、作業領域が足りなくなる
+            for (var i = 1; i < Sequences; i++) model.Remove(ContextSequence + i, 0);
+        }
+    }
+
+    private List<Node>? Extend(string reading, PredictOptions options, Func<bool>? cancelled)
     {
         var start = _context.Count;
-        IReadOnlyList<ReadingState> initial = [new(reading, "", "")];
-        // 最初のトークンを変えて Count 個に分ける。2 つ目からのトークンは、一番確率の高いものを選び続ける
-        var firsts = Choices(new Candidate(0, initial, _contextLogits), Math.Clamp(options.Count, 1, MaxCount));
-        var candidates = new List<Candidate>();
-        for (var i = 0; i < firsts.Count; i++)
+        var found = new List<Node>();
+        List<(Node Node, float[] Logits)> beam = [(new(null, -1, ContextSequence, [new(reading, "", "")], "", reading, reading, 1), _contextLogits)];
+        for (var step = 0; step < MaxTokens; step++)
         {
-            var c = new Candidate(ContextSequence + 1 + i, initial, _contextLogits);
-            model.Fork(ContextSequence, c.Sequence);
-            Append(c, firsts[i], options);
-            candidates.Add(c);
-        }
-        for (var step = 0; step < MaxTokens - 1; step++)
-        {
-            var running = candidates.FindAll(c => !c.Finished);
-            if (running.Count == 0) break;
+            var children = new List<Node>();
+            foreach (var (node, logits) in beam) children.AddRange(Expand(node, logits, reading));
+            found.AddRange(children.Where(c => c.Done));
+            var next = children.Where(c => !c.Ended && c.Text.Length < options.MaxLength && c.Probability >= options.MinConfidence * MinShare)
+                .OrderByDescending(c => c.Probability).Take(Width).ToList();
+            // 読みの続きの確率は、伸ばしているものの合計を超えない。下限に届かないなら、この先は計算しても使わない
+            if (step == MaxTokens - 1 || next.Sum(c => c.Probability) < options.MinConfidence) break;
             if (cancelled?.Invoke() == true) return null;
-            var logits = model.Decode([.. running.Select(c => new Feed(c.Tokens[^1].Token, start + step, c.Sequence, true))]);
-            for (var i = 0; i < running.Count; i++)
-            {
-                running[i].Logits = logits[i];
-                if (Choices(running[i], 1) is [var choice]) Append(running[i], choice, options);
-                else running[i].Finished = true;
-            }
+            // 同じ親から何本も伸びるので、系列を 2 組持って交互に使う
+            var first = ContextSequence + 1 + step % 2 * Width;
+            next = [.. next.Select((c, i) => c with { Sequence = first + i })];
+            foreach (var c in next) model.Fork(c.Parent!.Sequence, c.Sequence);
+            var results = model.Decode([.. next.Select(c => new Feed(c.Token, start + step, c.Sequence, true))]);
+            beam = [.. next.Zip(results)];
         }
-        return candidates;
+        return found;
     }
 
-    private readonly record struct Choice(int Token, float Probability, IReadOnlyList<ReadingState>? States);
-
-    /// <summary>次のトークンを確率の高い順に count 個。読みが残っていれば、読みに合うものの中での確率にする。</summary>
-    private List<Choice> Choices(Candidate c, int count)
+    /// <summary>次のトークンを確率の高い順に。読みが残っていれば、読みに合うものの中での確率にする。</summary>
+    private IEnumerable<Node> Expand(Node node, float[] logits, string typed)
     {
-        if (c.DoneAt > 0)
+        if (node.Done)
         {
-            var best = IndexOfMax(c.Logits);
-            // 文の終わり・改行など、文字にできないものが一番なら、そこで終わる
-            return index.Text(best) is null ? [] : [new(best, Probability(c.Logits, best), null)];
+            foreach (var (token, probability) in Best(logits))
+            {
+                // 文の終わり・改行など、文字にできないもの
+                if (index.Text(token) is not { } text) continue;
+                var known = index.ReadingOf(token);
+                yield return new(node, token, 0, null, node.Text + text, node.Full + (known ?? text), node.Readable ? node.Known + known : node.Known, node.Probability * probability)
+                {
+                    Readable = node.Readable && known is not null,
+                    Ended = text.AsSpan().ContainsAny(SentenceEnds),
+                };
+            }
+            yield break;
         }
-        var allowed = index.Step(c.States);
-        if (allowed.Count == 0) return [];
+        var allowed = index.Step(node.States!);
+        if (allowed.Count == 0) yield break;
         // 語の途中なら、続きの漢字は決まっている。決まっているからではなく、モデルが続くと見込む確率で数える (元 + 華 のような外れに自信を持たない)
-        var forced = c.States.All(s => s.Surface.Length > 0);
+        var forced = node.States!.All(s => s.Surface.Length > 0);
         // トークンの確率と、そのトークンをこう読む確率の積
-        var scored = allowed.Select(x => (Token: x.Key, States: x.Value, Score: c.Logits[x.Key] + x.Value.Max(s => s.Weight))).OrderByDescending(x => x.Score).ToList();
+        var scored = allowed.Select(x => (Token: x.Key, States: x.Value, Score: logits[x.Key] + x.Value.Max(s => s.Weight))).OrderByDescending(x => x.Score).ToList();
         var top = scored[0].Score;
         var sum = scored.Sum(x => Math.Exp(x.Score - top));
-        return [.. scored.Take(count).Select(x => new Choice(x.Token, forced ? Probability(c.Logits, x.Token) : (float)(Math.Exp(x.Score - top) / sum), x.States))];
-    }
-
-    private void Append(Candidate c, Choice choice, PredictOptions options)
-    {
-        var text = index.Text(choice.Token)!;
-        c.Tokens.Add((choice.Token, choice.Probability));
-        c.Length += text.Length;
-        c.Confidence *= choice.Probability;
-        if (choice.States is { } states)
+        foreach (var (token, states, score) in scored.Take(Branches))
         {
-            if (states.FirstOrDefault(s => s.Done) is { Rest: not null } done) (c.DoneAt, c.Tail) = (c.Tokens.Count, done.Tail);
-            else c.States = states;
+            var probability = node.Probability * (forced ? Probability(logits, token) : (float)(Math.Exp(score - top) / sum));
+            var text = node.Text + index.Text(token);
+            yield return states.Where(s => s.Done).Select(s => s.Tail).FirstOrDefault() is { } tail
+                ? new(node, token, 0, null, text, typed + tail, typed + tail, probability)
+                : new(node, token, 0, states, text, typed, typed, probability);
         }
-        else if (text.AsSpan().ContainsAny(SentenceEnds)) c.Finished = true;
-        // 確信度は下がるだけなので、下限を割ったら、この先は計算しても使わない
-        if (c.Length >= options.MaxLength || c.Confidence < options.MinConfidence) c.Finished = true;
     }
 
-    private static readonly System.Buffers.SearchValues<char> SentenceEnds = System.Buffers.SearchValues.Create("。、！？!?\n」』）)");
-
-    /// <summary>確信度が足りる一番長い所で切る。</summary>
-    private Prediction? Cut(Candidate c, string typed, PredictOptions options)
+    /// <summary>
+    /// 読みごとに確率をまとめて、下限に届く一番長い読みを選ぶ。書き方やトークンの切れ目が違うだけの続き (方が・ほうが) で確率が割れて、どれも下限に届かないのを防ぐ。
+    /// 出す文字は、その読みの中で一番確率の高いもの。
+    /// </summary>
+    internal static List<Prediction> Choose(List<Node> nodes, string typed, PredictOptions options)
     {
-        if (c.DoneAt == 0) return null;
-        Prediction? result = null;
-        var (text, reading, confidence, readable) = ("", typed + c.Tail, 1f, true);
-        for (var i = 0; i < c.Tokens.Count; i++)
+        var readings = Confidences(nodes, typed, options);
+        var chosen = new List<Prediction>();
+        while (chosen.Count < Math.Clamp(options.Count, 1, MaxCount) && readings.Count > 0)
         {
-            var (token, probability) = c.Tokens[i];
-            confidence *= probability;
-            if (confidence < options.MinConfidence) break;
-            text += index.Text(token);
-            if (i + 1 > c.DoneAt)
-            {
-                readable &= index.ReadingOf(token) is not null;
-                if (readable) reading += index.ReadingOf(token);
-            }
-            if (i + 1 >= c.DoneAt && text.Length <= options.MaxLength && reading.Length - typed.Length >= options.MinSaving) result = new(text, reading, confidence);
+            var best = chosen.Count == 0 ? readings.MaxBy(r => (r.Full.Length, r.Prediction.Confidence)) : readings.MaxBy(r => (r.Prediction.Confidence, r.Full.Length));
+            chosen.Add(best.Prediction);
+            // 選んだものの途中や続きは、別の候補にしない
+            readings.RemoveAll(r => r.Full.StartsWith(best.Full, StringComparison.Ordinal) || best.Full.StartsWith(r.Full, StringComparison.Ordinal));
+        }
+        return chosen;
+    }
+
+    private static List<(string Full, Prediction Prediction)> Confidences(List<Node> nodes, string typed, PredictOptions options)
+    {
+        var result = new List<(string, Prediction)>();
+        foreach (var group in nodes.GroupBy(n => n.Full))
+        {
+            var full = group.Key;
+            if (full.Length - typed.Length < options.MinSaving) continue;
+            var confidence = 0f;
+            // この読みに初めて届いた所だけを足す (その先は、届いた所の確率に含まれている)
+            foreach (var n in nodes)
+                if (n.Full.StartsWith(full, StringComparison.Ordinal) && !(n.Parent is { Done: true } parent && parent.Full.StartsWith(full, StringComparison.Ordinal))) confidence += n.Probability;
+            if (confidence < options.MinConfidence) continue;
+            var shown = group.GroupBy(n => n.Text).Where(g => g.Key.Length <= options.MaxLength).MaxBy(g => g.Sum(n => n.Probability));
+            if (shown is not null) result.Add((full, new(shown.Key, shown.First().Known, Math.Min(1, confidence))));
         }
         return result;
     }
 
-    /// <summary>評価用: 表示する所で切らずに、選んだトークンと確率をそのまま返す。</summary>
-    internal IReadOnlyList<(string Text, float Probability)> Trace(string context, string reading, PredictOptions options)
+    /// <summary>評価用: 下限に届く読みを、短い順に全部返す。</summary>
+    internal IReadOnlyList<Prediction> Trace(string context, string reading, PredictOptions options)
     {
         Prepare(context, null);
-        var c = Generate(reading, options, null)!;
-        return c.Count == 0 ? [] : [.. c[0].Tokens.Select(t => (index.Text(t.Token)!, t.Probability))];
+        return [.. Confidences(Search(reading, options, null)!, reading, options).OrderBy(x => x.Full.Length).Select(x => x.Prediction)];
     }
 
     private static int IndexOfMax(ReadOnlySpan<float> x)
@@ -193,13 +209,32 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
         return best;
     }
 
+    /// <summary>語彙全体の中で、確率の高いトークンを Branches 個。</summary>
+    private static List<(int Token, float Probability)> Best(float[] logits)
+    {
+        var top = new PriorityQueue<int, float>(Branches + 1);
+        for (var i = 0; i < logits.Length; i++)
+        {
+            if (top.Count < Branches) top.Enqueue(i, logits[i]);
+            else if (top.TryPeek(out _, out var least) && logits[i] > least) top.EnqueueDequeue(i, logits[i]);
+        }
+        var max = logits[IndexOfMax(logits)];
+        var sum = Sum(logits, max);
+        return [.. top.UnorderedItems.Select(x => (x.Element, (float)(Math.Exp(x.Priority - max) / sum)))];
+    }
+
     /// <summary>語彙全体の中での確率。</summary>
     private static float Probability(ReadOnlySpan<float> logits, int token)
     {
         var max = logits[IndexOfMax(logits)];
+        return (float)(Math.Exp(logits[token] - max) / Sum(logits, max));
+    }
+
+    private static double Sum(ReadOnlySpan<float> logits, float max)
+    {
         double sum = 0;
         // 一番より e^-20 倍以下のものは、全部足しても結果が変わらないので飛ばす
         foreach (var x in logits) if (x > max - 20) sum += Math.Exp(x - max);
-        return (float)(Math.Exp(logits[token] - max) / sum);
+        return sum;
     }
 }
