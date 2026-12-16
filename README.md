@@ -10,15 +10,16 @@
 
 ## 用意
 
-```powershell
-dotnet publish src/Nextoken -c Release -r win-x64 -o publish
-.\publish\nextoken.exe setup
+Git Bash で次を実行すると、`publish/` に実行ファイルとモデルができる。
+
+```sh
+./setup.sh
 ```
 
-`setup` は約 1 GB を取ってきて (版とハッシュは固定)、`publish\data` に約 290 MB のファイルを作る。終わったら `data\downloads` は消してよい。
-Native AOT のビルドには、Visual Studio の「C++ によるデスクトップ開発」が要る。Actions の成果物 `nextoken-win-x64` を使えば、ビルドは要らない。
+約 1 GB を取ってきて (版とハッシュは固定)、約 290 MB のファイルを `publish/data` に作る。終わったら `publish/data/downloads` は消してよい。
+.NET SDK 10 以上と、Visual Studio の「C++ によるデスクトップ開発」(Native AOT に使う) が要る。
 
-Linux では、[llama.cpp](https://github.com/ggml-org/llama.cpp) の `b11719` を共有ライブラリとしてビルドし、`setup --llama <フォルダー>` で渡す。
+Linux では、[llama.cpp](https://github.com/ggml-org/llama.cpp) の `b11719` を共有ライブラリとしてビルドし、`LLAMA_DIR=<フォルダー> ./setup.sh` で渡す。
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON

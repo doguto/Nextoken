@@ -4,3 +4,4 @@ data/
 *.gguf
 *.index
 .vs/
+publish/
