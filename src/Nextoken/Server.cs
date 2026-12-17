@@ -31,7 +31,19 @@ internal sealed class Server(Predictor predictor)
             var options = new PredictOptions(request.Count, request.MinConfidence);
             if (predictor.Predict(request.Context, request.Reading, options, () => _superseded, request.Phrases) is { } predictions)
                 writer.WriteLine(JsonSerializer.Serialize(new Response(request.Id, predictions), Json.Response));
+            Collect();
         }
+    }
+
+    private long _collected = GC.GetTotalAllocatedBytes();
+
+    /// <summary>ごみが溜まっていたら、答えを返した後に片付ける。GC に任せると、キャッシュの大きい CPU では 100 MB 以上溜まるまで動かない。</summary>
+    private void Collect()
+    {
+        const int Garbage = 16 << 20;
+        if (GC.GetTotalAllocatedBytes() - _collected < Garbage) return;
+        GC.Collect(0);
+        _collected = GC.GetTotalAllocatedBytes();
     }
 
     private void Read(Stream input)

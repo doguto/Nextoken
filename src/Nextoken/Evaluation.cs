@@ -65,7 +65,7 @@ internal static class Evaluation
             var lm = predictor.Trace(x.GetProperty("ctx").GetString()!, reading, new(MinConfidence: 0.2f));
             search.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             started = Stopwatch.GetTimestamp();
-            var fits = predictor.Fit([.. x.GetProperty("phrases").EnumerateArray().Select(p => p.GetString()!)], reading);
+            var fits = predictor.Fit([.. x.GetProperty("phrases").EnumerateArray().Select(p => p.GetString()!).Take(Predictor.MaxPhrases)], reading);
             fit.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             w.WriteStartObject();
             w.WriteStartArray("lm");

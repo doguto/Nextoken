@@ -2,8 +2,8 @@ using System.Runtime.InteropServices;
 
 namespace Nextoken.Llama;
 
-/// <summary>バッチに入れる 1 トークン。Output なら、そのトークンの次の確率を取り出す。</summary>
-internal readonly record struct Feed(int Token, int Position, int Sequence, bool Output);
+/// <summary>バッチに入れる 1 トークン。Output があれば、そのトークンの次の確率 (正規化していない対数) を入れる。</summary>
+internal readonly record struct Feed(int Token, int Position, int Sequence, float[]? Output);
 
 /// <summary>GGUF のモデルと、その KV キャッシュ。1 つのスレッドから使う。</summary>
 internal sealed unsafe class LanguageModel : IDisposable
@@ -27,7 +27,8 @@ internal sealed unsafe class LanguageModel : IDisposable
         cp.Ctx = (uint)contextSize;
         cp.Batch = cp.Ubatch = BatchSize;
         cp.SeqMax = (uint)sequences;
-        cp.OutputsMax = BatchSize;
+        // 1 回に確率を取り出す数。系列の数より少なくはできない
+        cp.OutputsMax = (uint)sequences;
         cp.Threads = cp.ThreadsBatch = threads;
         // 系列 (候補) ごとに前の文章を複製せず、共有する
         cp.KvUnified = 1;
@@ -43,10 +44,8 @@ internal sealed unsafe class LanguageModel : IDisposable
 
     public int ContextSize { get; }
 
-    /// <summary>feeds を流し、Output のものの次の確率 (正規化していない対数) を、その順に返す。</summary>
-    public List<float[]> Decode(ReadOnlySpan<Feed> feeds)
+    public void Decode(ReadOnlySpan<Feed> feeds)
     {
-        var logits = new List<float[]>();
         while (!feeds.IsEmpty)
         {
             var part = feeds[..Math.Min(BatchSize, feeds.Length)];
@@ -59,20 +58,20 @@ internal sealed unsafe class LanguageModel : IDisposable
                 batch.Pos[i] = part[i].Position;
                 batch.SeqCount[i] = 1;
                 batch.SeqId[i][0] = part[i].Sequence;
-                batch.Logits[i] = part[i].Output ? (byte)1 : (byte)0;
+                batch.Logits[i] = part[i].Output is null ? (byte)0 : (byte)1;
             }
             var result = Native.llama_decode(_context, batch);
             if (result != 0) throw new InvalidOperationException($"モデルの計算に失敗しました ({result})");
             for (var i = 0; i < part.Length; i++)
-                if (part[i].Output) logits.Add(new ReadOnlySpan<float>(Native.llama_get_logits_ith(_context, i), VocabularySize).ToArray());
+                if (part[i].Output is { } output) new ReadOnlySpan<float>(Native.llama_get_logits_ith(_context, i), VocabularySize).CopyTo(output);
         }
-        return logits;
     }
 
-    public void Fork(int from, int to)
+    /// <summary>系列 from の、end より前 (-1 なら全部) を系列 to にする。計算した中身は共有する。</summary>
+    public void Fork(int from, int to, int end = -1)
     {
         Remove(to, 0);
-        Native.llama_memory_seq_cp(_memory, from, to, -1, -1);
+        Native.llama_memory_seq_cp(_memory, from, to, -1, end);
     }
 
     public void Remove(int sequence, int fromPosition) => Native.llama_memory_seq_rm(_memory, sequence, fromPosition, -1);

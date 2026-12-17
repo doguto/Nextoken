@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using Nextoken.Llama;
 using Nextoken.Readings;
 
@@ -26,20 +25,15 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     private const int Branches = 8;
     /// <summary>下限のこの割合より確率の低い続きは伸ばさない。</summary>
     private const float MinShare = 0.1f;
-    /// <summary>モデルに要る系列の数。</summary>
-    public const int Sequences = 1 + Width * 2;
-    /// <summary>前の文章を置く系列。候補は 1 番から。</summary>
-    private const int ContextSequence = 0;
 
     private static readonly System.Buffers.SearchValues<char> SentenceEnds = System.Buffers.SearchValues.Create("。、！？!?\n」』）)");
 
     private readonly Tokenizer _tokenizer = new(index);
     private readonly ContextWindow _window = new();
-    private List<int> _context = [];
-    private float[] _contextLogits = [];
+    private readonly Continuations _continuations = new(model);
 
     /// <summary>続きの 1 つ。Full は読み (分からないトークンは文字のまま)、Known は最初から分かっている所までの読み。</summary>
-    internal sealed record Node(Node? Parent, int Token, int Sequence, IReadOnlyList<ReadingState>? States, string Text, string Full, string Known, float Probability)
+    internal sealed record Node(Node? Parent, int Token, IReadOnlyList<ReadingState>? States, string Text, string Full, string Known, float Probability)
     {
         /// <summary>打った読みを使い切ったか。</summary>
         public bool Done => States is null;
@@ -66,65 +60,26 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     {
         var tokens = _tokenizer.Encode(context);
         // 候補の分の空きを残す。文の数は呼ぶ側が決めるので、ここでは溢れるときだけ古い方を捨てる
-        var limit = model.ContextSize - Width * 2 * MaxTokens;
+        var limit = model.ContextSize - Continuations.Sequences;
         if (tokens.Count > limit) tokens = [tokens[0], .. tokens[^(limit / 2)..]];
-        var same = 0;
-        while (same < Math.Min(tokens.Count, _context.Count) && tokens[same] == _context[same]) same++;
-        if (same == tokens.Count && same == _context.Count && _contextLogits.Length > 0) return true;
-        // 最後のトークンの確率が要るので、全部同じでも最後の 1 つは流し直す
-        same = Math.Min(same, tokens.Count - 1);
-        model.Remove(ContextSequence, same);
-        _context = tokens[..same];
-        _contextLogits = [];
-        // 長い文章の途中でもやめられるように、小分けに流す
-        const int Chunk = 32;
-        for (var i = same; i < tokens.Count; i += Chunk)
-        {
-            if (cancelled?.Invoke() == true) return false;
-            var end = Math.Min(tokens.Count, i + Chunk);
-            var feeds = new Feed[end - i];
-            for (var j = i; j < end; j++) feeds[j - i] = new(tokens[j], j, ContextSequence, j == tokens.Count - 1);
-            if (model.Decode(feeds) is [var logits]) _contextLogits = logits;
-            _context = tokens[..end];
-        }
-        return true;
+        return _continuations.Prepare(tokens, cancelled);
     }
 
     /// <summary>確率の高い続きを Width 本まで同時に伸ばし、途中で見つけた、打った読みを使い切ったものを全部返す。</summary>
     private List<Node>? Search(string reading, PredictOptions options, Func<bool>? cancelled)
     {
-        try
-        {
-            return Extend(reading, options, cancelled);
-        }
-        finally
-        {
-            // 残しておくと、前の文章が変わっても古い分が空かず、作業領域が足りなくなる
-            for (var i = 1; i < Sequences; i++) model.Remove(ContextSequence + i, 0);
-        }
-    }
-
-    private List<Node>? Extend(string reading, PredictOptions options, Func<bool>? cancelled)
-    {
-        var start = _context.Count;
         var found = new List<Node>();
-        List<(Node Node, float[] Logits)> beam = [(new(null, -1, ContextSequence, [new(reading, "", "")], "", reading, reading, 1), _contextLogits)];
+        List<(Node Node, Continuations.Entry At)> beam = [(new(null, -1, [new(reading, "", "")], "", reading, reading, 1), _continuations.Root!)];
         for (var step = 0; step < MaxTokens; step++)
         {
-            var children = new List<Node>();
-            foreach (var (node, logits) in beam) children.AddRange(Expand(node, logits, reading));
-            found.AddRange(children.Where(c => c.Done));
-            var next = children.Where(c => !c.Ended && c.Text.Length < options.MaxLength && c.Probability >= options.MinConfidence * MinShare)
-                .OrderByDescending(c => c.Probability).Take(Width).ToList();
+            var children = beam.SelectMany(b => Expand(b.Node, b.At.Logits, reading), (b, child) => (Node: child, b.At)).ToList();
+            found.AddRange(children.Select(c => c.Node).Where(c => c.Done));
+            var next = children.Where(c => !c.Node.Ended && c.Node.Text.Length < options.MaxLength && c.Node.Probability >= options.MinConfidence * MinShare)
+                .OrderByDescending(c => c.Node.Probability).Take(Width).ToList();
             // 読みの続きの確率は、伸ばしているものの合計を超えない。下限に届かないなら、この先は計算しても使わない
-            if (step == MaxTokens - 1 || next.Sum(c => c.Probability) < options.MinConfidence) break;
+            if (step == MaxTokens - 1 || next.Sum(c => c.Node.Probability) < options.MinConfidence) break;
             if (cancelled?.Invoke() == true) return null;
-            // 同じ親から何本も伸びるので、系列を 2 組持って交互に使う
-            var first = ContextSequence + 1 + step % 2 * Width;
-            next = [.. next.Select((c, i) => c with { Sequence = first + i })];
-            foreach (var c in next) model.Fork(c.Parent!.Sequence, c.Sequence);
-            var results = model.Decode([.. next.Select(c => new Feed(c.Token, start + step, c.Sequence, true))]);
-            beam = [.. next.Zip(results)];
+            beam = [.. next.Select(c => c.Node).Zip(_continuations.Extend(next.Select(c => (c.At, c.Node.Token))))];
         }
         return found;
     }
@@ -139,7 +94,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
                 // 文の終わり・改行など、文字にできないもの
                 if (index.Text(token) is not { } text) continue;
                 var known = index.ReadingOf(token);
-                yield return new(node, token, 0, null, node.Text + text, node.Full + (known ?? text), node.Readable ? node.Known + known : node.Known, node.Probability * probability)
+                yield return new(node, token, null, node.Text + text, node.Full + (known ?? text), node.Readable ? node.Known + known : node.Known, node.Probability * probability)
                 {
                     Readable = node.Readable && known is not null,
                     Ended = text.AsSpan().ContainsAny(SentenceEnds),
@@ -160,8 +115,8 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
             var probability = node.Probability * (forced ? Probability(logits, token) : (float)(Math.Exp(score - top) / sum));
             var text = node.Text + index.Text(token);
             yield return states.Where(s => s.Done).Select(s => s.Tail).FirstOrDefault() is { } tail
-                ? new(node, token, 0, null, text, typed + tail, typed + tail, probability)
-                : new(node, token, 0, states, text, typed, typed, probability);
+                ? new(node, token, null, text, typed + tail, typed + tail, probability)
+                : new(node, token, states, text, typed, typed, probability);
         }
     }
 
@@ -228,7 +183,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     internal readonly record struct PhraseFit(double Constrained, double Free, int ConstrainedTokens, int FreeTokens);
 
     /// <summary>1 回に見る語句の数。</summary>
-    private const int MaxPhrases = 3;
+    public const int MaxPhrases = 3;
 
     /// <summary>語句 1 つに使うトークンの上限。長い語句は、先頭だけで見る。</summary>
     private const int MaxPhraseTokens = 8;
@@ -237,44 +192,28 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     internal List<PhraseFit> Fit(IReadOnlyList<string> phrases, string typed)
     {
         var tokens = phrases.Select(p => _tokenizer.Encode(p).Skip(1).SkipWhile(t => index.Pieces[t] == "▁").Take(MaxPhraseTokens).ToList()).ToList();
-        var feeds = new List<Feed>();
-        for (var i = 0; i < tokens.Count; i++)
+        // 最後のトークンの次の確率は要らない
+        var paths = _continuations.Follow([.. tokens.Select(t => t[..Math.Max(0, t.Count - 1)])]);
+        return [.. tokens.Zip(paths, (phrase, path) => Fit(phrase, path, typed))];
+    }
+
+    private PhraseFit Fit(List<int> phrase, List<Continuations.Entry> path, string typed)
+    {
+        IReadOnlyList<ReadingState>? states = [new(typed, "", "")];
+        var (constrained, free, constrainedTokens, freeTokens) = (0.0, 0.0, 0, 0);
+        for (var j = 0; j < phrase.Count; j++)
         {
-            model.Fork(ContextSequence, ContextSequence + 1 + i);
-            for (var j = 0; j < tokens[i].Count - 1; j++) feeds.Add(new(tokens[i][j], _context.Count + j, ContextSequence + 1 + i, true));
-        }
-        try
-        {
-            var logits = feeds.Count > 0 ? model.Decode(CollectionsMarshal.AsSpan(feeds)) : [];
-            var at = 0;
-            var result = new List<PhraseFit>();
-            foreach (var phrase in tokens)
+            if (states is null)
             {
-                IReadOnlyList<ReadingState>? states = [new(typed, "", "")];
-                var (constrained, free, constrainedTokens, freeTokens) = (0.0, 0.0, 0, 0);
-                for (var j = 0; j < phrase.Count; j++)
-                {
-                    var x = j == 0 ? _contextLogits : logits[at + j - 1];
-                    if (states is null)
-                    {
-                        free += Math.Log(Math.Max(Probability(x, phrase[j]), 1e-12));
-                        freeTokens++;
-                        continue;
-                    }
-                    var (probability, next) = Match(x, states, phrase[j]);
-                    constrained += Math.Log(Math.Max(probability, 1e-12));
-                    constrainedTokens++;
-                    states = next;
-                }
-                at += Math.Max(0, phrase.Count - 1);
-                result.Add(new(constrained, free, constrainedTokens, freeTokens));
+                free += Math.Log(Math.Max(Probability(path[j].Logits, phrase[j]), 1e-12));
+                freeTokens++;
+                continue;
             }
-            return result;
+            (var probability, states) = Match(path[j].Logits, states, phrase[j]);
+            constrained += Math.Log(Math.Max(probability, 1e-12));
+            constrainedTokens++;
         }
-        finally
-        {
-            for (var i = 0; i < tokens.Count; i++) model.Remove(ContextSequence + 1 + i, 0);
-        }
+        return new(constrained, free, constrainedTokens, freeTokens);
     }
 
     /// <summary>読みで縛ったときに token を選ぶ確率と、その後の読み (使い切ったか、索引に無い読み方なら null)。</summary>
