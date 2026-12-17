@@ -64,6 +64,7 @@ Equal("方が:0.55 星が:0.15", Choose(3, kanji, kana, Node(null, "星が", "�
 Equal("星が:0.25 他が:0.20", Choose(3, Node(null, "他が", "ほかが", 0.2f), Node(null, "星が", "ほしが", 0.25f)), "合計が下限に届けば出す");
 Equal("", Choose(3, Node(null, "他が", "ほかが", 0.15f), Node(null, "星が", "ほしが", 0.2f)), "合計も届かない");
 Equal("", Choose(1, Node(null, "他が", "ほかが", 0.2f), Node(null, "星が", "ほしが", 0.25f)), "1 つだけ出すときは、1 つで届くものだけ");
+Equal("星が:0.20", string.Join(" ", Predictor.Choose([Node(null, "他が", "ほかが", 0.15f), Node(null, "星が", "ほしが", 0.2f)], "ほ", new(3, 0.4f) { HintConfidence = 0.1f }).Select(p => $"{p.Text}:{p.Confidence:F2}")), "下限に届かないときは、一番確かな 1 つだけ");
 string With(params Prediction[] phrases) => string.Join(" ", Predictor.Choose([kanji, kana], "ほ", new(1, 0.4f), [.. phrases]).Select(p => p.Text));
 Equal("星が", With(new Prediction("星が", "ほしが", 0.6f)), "覚えている語句の方が確かなら、それを出す");
 Equal("方が", With(new Prediction("星が", "ほしが", 0.5f)), "モデルの予測の方が確か");

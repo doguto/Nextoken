@@ -36,9 +36,9 @@ internal sealed class Server(Predictor predictor)
                 if (note.Forget is { } text) predictor.Forget(text);
             }
             if (request is null) continue;
-            var options = new PredictOptions(request.Count, request.MinConfidence);
+            var options = new PredictOptions(request.Count, request.MinConfidence) { HintConfidence = request.HintConfidence };
             if (predictor.Predict(request.Context, request.Reading, options, () => _superseded, request.Phrases) is { } predictions)
-                writer.WriteLine(JsonSerializer.Serialize(new Response(request.Id, predictions), Json.Response));
+                writer.WriteLine(JsonSerializer.Serialize(new Response(request.Id, predictions, options.IsHint(predictions)), Json.Response));
             Collect();
         }
     }

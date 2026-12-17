@@ -18,7 +18,12 @@ internal sealed record PredictOptions(int Count = 1, float MinConfidence = 0.4f,
     /// 候補 1 つの確信度の下限。1 つだけ出すときは MinConfidence。いくつか出すときは、合計が MinConfidence に届けばよいので、1 つずつはその 1/4 でよい
     /// (「今日は」と「今日の」のように、どちらかではあるが決まらない場面で出せる)。
     /// </summary>
-    public float Floor => Count > 1 ? MinConfidence / 4 : MinConfidence;
+    public float Floor => Math.Min(Count > 1 ? MinConfidence / 4 : MinConfidence, HintConfidence > 0 ? HintConfidence : 1);
+
+    /// <summary>下限に届く候補が無いとき、一番確かな 1 つがこれに届けば返す。0 なら返さない。</summary>
+    public float HintConfidence { get; init; }
+
+    public bool IsHint(IReadOnlyList<Prediction> predictions) => predictions is [var only] && only.Confidence < MinConfidence;
 }
 
 /// <summary>前の文章と、打ちかけの読みから、続きを予測する。1 つのスレッドから使う。</summary>
@@ -219,7 +224,9 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index, History? 
             // 選んだものの途中や続きは、別の候補にしない
             rest.RemoveAll(c => Related(c.Full, next.Full));
         }
-        return chosen.Sum(c => c.Prediction.Confidence) >= options.MinConfidence ? chosen : [];
+        if (chosen.Sum(c => c.Prediction.Confidence) >= options.MinConfidence) return chosen;
+        // 下限に届かないときは、確信度の高い順に選んでいるので、先頭が一番確か
+        return options.HintConfidence > 0 && chosen is [var best, ..] && best.Prediction.Confidence >= options.HintConfidence ? [best] : [];
     }
 
     private static bool Related(string a, string b) => a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);
