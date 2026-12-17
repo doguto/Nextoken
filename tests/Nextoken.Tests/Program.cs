@@ -59,6 +59,10 @@ Equal("方が:0.55", Choose(1, kanji, kana), "書き方が違うだけなら、�
 Equal("方が:0.55", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.2f)), "続きの確率は二重に数えない");
 Equal("ほうがいい:0.45", Choose(1, kanji, kana, Node(kanji, "方がいい", "ほうがいい", 0.22f), Node(kana, "ほうがいい", "ほうがいい", 0.23f)), "下限に届く一番長い読み");
 Equal("", Choose(1, kanji), "下限に届かない");
+Equal("方が:0.55 星が:0.15", Choose(3, kanji, kana, Node(null, "星が", "ほしが", 0.15f), Node(null, "他が", "ほかが", 0.05f)), "いくつか出すときは、2 つ目からは下限の 1/4 でよい");
+Equal("星が:0.25 他が:0.20", Choose(3, Node(null, "他が", "ほかが", 0.2f), Node(null, "星が", "ほしが", 0.25f)), "合計が下限に届けば出す");
+Equal("", Choose(3, Node(null, "他が", "ほかが", 0.15f), Node(null, "星が", "ほしが", 0.2f)), "合計も届かない");
+Equal("", Choose(1, Node(null, "他が", "ほかが", 0.2f), Node(null, "星が", "ほしが", 0.25f)), "1 つだけ出すときは、1 つで届くものだけ");
 string With(params Prediction[] phrases) => string.Join(" ", Predictor.Choose([kanji, kana], "ほ", new(1, 0.4f), [.. phrases]).Select(p => p.Text));
 Equal("星が", With(new Prediction("星が", "ほしが", 0.6f)), "覚えている語句の方が確かなら、それを出す");
 Equal("方が", With(new Prediction("星が", "ほしが", 0.5f)), "モデルの予測の方が確か");

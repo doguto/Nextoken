@@ -11,7 +11,14 @@ internal sealed record Prediction(string Text, string Reading, float Confidence)
 /// <param name="MinConfidence">確信度がこれ未満の予測は返さない。長く続けるほど下がるので、続きの長さもこれで決まる。</param>
 /// <param name="MinSaving">打たずに済む読みがこれ未満の予測は返さない。</param>
 /// <param name="MaxLength">予測の最大の文字数。</param>
-internal sealed record PredictOptions(int Count = 1, float MinConfidence = 0.4f, int MinSaving = 2, int MaxLength = 20);
+internal sealed record PredictOptions(int Count = 1, float MinConfidence = 0.4f, int MinSaving = 2, int MaxLength = 20)
+{
+    /// <summary>
+    /// 候補 1 つの確信度の下限。1 つだけ出すときは MinConfidence。いくつか出すときは、合計が MinConfidence に届けばよいので、1 つずつはその 1/4 でよい
+    /// (「今日は」と「今日の」のように、どちらかではあるが決まらない場面で出せる)。
+    /// </summary>
+    public float Floor => Count > 1 ? MinConfidence / 4 : MinConfidence;
+}
 
 /// <summary>前の文章と、打ちかけの読みから、続きを予測する。1 つのスレッドから使う。</summary>
 internal sealed class Predictor(LanguageModel model, TokenIndex index)
@@ -77,7 +84,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
             var next = children.Where(c => !c.Node.Ended && c.Node.Text.Length < options.MaxLength && c.Node.Probability >= options.MinConfidence * MinShare)
                 .OrderByDescending(c => c.Node.Probability).Take(Width).ToList();
             // 読みの続きの確率は、伸ばしているものの合計を超えない。下限に届かないなら、この先は計算しても使わない
-            if (step == MaxTokens - 1 || next.Sum(c => c.Node.Probability) < options.MinConfidence) break;
+            if (step == MaxTokens - 1 || next.Sum(c => c.Node.Probability) < options.Floor) break;
             if (cancelled?.Invoke() == true) return null;
             beam = [.. next.Select(c => c.Node).Zip(_continuations.Extend(next.Select(c => (c.At, c.Node.Token))))];
         }
@@ -128,20 +135,27 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
     internal static List<Prediction> Choose(List<Node> nodes, string typed, PredictOptions options, List<Prediction>? phrases = null)
     {
         var readings = Confidences(nodes, typed, options);
+        phrases ??= [];
         var chosen = new List<Prediction>();
-        while (chosen.Count < Math.Clamp(options.Count, 1, MaxCount) && (readings.Count > 0 || phrases is { Count: > 0 }))
+        void Add(string full, Prediction prediction)
         {
-            (string Full, Prediction Prediction)? best = readings.Count == 0 ? null
-                : chosen.Count == 0 ? readings.MaxBy(r => (r.Full.Length, r.Prediction.Confidence)) : readings.MaxBy(r => (r.Prediction.Confidence, r.Full.Length));
-            if (phrases?.MaxBy(p => p.Confidence) is { } phrase && (best is not { } b ||
-                (Related(b.Full, phrase.Reading) ? phrase.Reading.Length > b.Full.Length : phrase.Confidence > b.Prediction.Confidence))) best = (phrase.Reading, phrase);
-            var (full, prediction) = best!.Value;
             chosen.Add(prediction);
             // 選んだものの途中や続きは、別の候補にしない
             readings.RemoveAll(r => Related(r.Full, full));
-            phrases?.RemoveAll(p => Related(p.Reading, full));
+            phrases.RemoveAll(p => Related(p.Reading, full));
         }
-        return chosen;
+        // 先頭は、1 つだけで下限に届くものがあれば、その中で一番長いもの
+        var sure = readings.Where(r => r.Prediction.Confidence >= options.MinConfidence).OrderByDescending(r => (r.Full.Length, r.Prediction.Confidence)).Take(1).ToList();
+        if (phrases.Where(p => p.Confidence >= options.MinConfidence).MaxBy(p => p.Confidence) is { } phrase && (sure is not [var best] ||
+            (Related(best.Full, phrase.Reading) ? phrase.Reading.Length > best.Full.Length : phrase.Confidence > best.Prediction.Confidence))) sure = [(phrase.Reading, phrase)];
+        if (sure is [var first]) Add(first.Full, first.Prediction);
+        // 残りは、確信度の高い順
+        while (chosen.Count < Math.Clamp(options.Count, 1, MaxCount) && readings.Concat(phrases.Select(p => (Full: p.Reading, Prediction: p))).ToList() is { Count: > 0 } rest)
+        {
+            var (full, prediction) = rest.MaxBy(r => (r.Prediction.Confidence, r.Full.Length));
+            Add(full, prediction);
+        }
+        return chosen.Sum(p => p.Confidence) >= options.MinConfidence ? chosen : [];
     }
 
     private static bool Related(string a, string b) => a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);
@@ -156,7 +170,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
             .Take(MaxPhrases).ToList();
         var fits = Fit([.. usable.Select(p => p.Text)], typed);
         return [.. usable.Zip(fits, (p, f) => new Prediction(p.Text, p.Reading, (float)(1 / (1 + Math.Exp(-(0.18 * f.Constrained + 0.43 * f.Free + 0.34 * Math.Log(Math.Max(1, p.Count)) + 0.78))))))
-            .Where(p => p.Confidence >= options.MinConfidence)];
+            .Where(p => p.Confidence >= options.Floor)];
     }
 
     private static List<(string Full, Prediction Prediction)> Confidences(List<Node> nodes, string typed, PredictOptions options)
@@ -170,7 +184,7 @@ internal sealed class Predictor(LanguageModel model, TokenIndex index)
             // この読みに初めて届いた所だけを足す (その先は、届いた所の確率に含まれている)
             foreach (var n in nodes)
                 if (n.Full.StartsWith(full, StringComparison.Ordinal) && !(n.Parent is { Done: true } parent && parent.Full.StartsWith(full, StringComparison.Ordinal))) confidence += n.Probability;
-            if (confidence < options.MinConfidence) continue;
+            if (confidence < options.Floor) continue;
             var shown = group.GroupBy(n => n.Text).Where(g => g.Key.Length <= options.MaxLength).MaxBy(g => g.Sum(n => n.Probability));
             if (shown is not null) result.Add((full, new(shown.Key, shown.First().Known, Math.Min(1, confidence))));
         }
