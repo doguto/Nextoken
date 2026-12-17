@@ -12,5 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Nextoken.Tests" />
+    <EmbeddedResource Include="Personal/ranker.txt" LogicalName="ranker.txt" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 // モデル無しで確かめられる所のテスト。dotnet run --project tests/Nextoken.Tests
 using Nextoken;
+using Nextoken.Personal;
 using Nextoken.Readings;
 
 var failed = 0;
@@ -67,6 +68,39 @@ string With(params Prediction[] phrases) => string.Join(" ", Predictor.Choose([k
 Equal("星が", With(new Prediction("星が", "ほしが", 0.6f)), "覚えている語句の方が確かなら、それを出す");
 Equal("方が", With(new Prediction("星が", "ほしが", 0.5f)), "モデルの予測の方が確か");
 Equal("方が早い", With(new Prediction("方が早い", "ほうがはやい", 0.45f)), "予測の続きになる語句なら、長い方");
+
+// 履歴
+var historyFile = Path.Combine(Path.GetTempPath(), $"nextoken-{Guid.NewGuid():N}.tsv");
+var history = new History(historyFile);
+string Find(History h, string context, string typed) => string.Join(" ", h.Find(context, typed, 2, 20).Phrases.OrderBy(p => p.Reading, StringComparer.Ordinal).Select(p => $"{p.Text}:{p.Count}/{p.Near}/{p.Far}"));
+History Reload()
+{
+    var h = new History(historyFile);
+    h.Refresh();
+    return h;
+}
+history.Learn("", [("今日の", "きょうの"), ("天気は、", "てんきは"), ("どう？", "どう"), ("今日は", "きょうは")]);
+Equal("今日の天気は:2/2/2 今日の天気は、どう:1/1/1", Find(history, "", "きょうの"), "文節をつなげた語句 (文の始め)");
+Equal("天気は:2/2/2 天気は、どう:1/1/1", Find(history, "ねえ、今日の", "て"), "前の文字が同じ");
+Equal("天気は:2/0/0 天気は、どう:1/0/0", Find(history, "明日も", "て"), "前の文字が違う");
+Equal("", Find(history, "", "どうき"), "文の終わりをまたがない");
+Equal("今日の天気は:2/2/2 今日の天気は、どう:1/1/1", Find(Reload(), "", "きょうの"), "ファイルから読み直す");
+history.Forget("天気は");
+Equal("天気は、どう:1/1/1", Find(history, "今日の", "て"), "消した語句");
+Equal("天気は、どう:1/1/1", Find(Reload(), "今日の", "て"), "消したことも読み直す");
+File.Delete(historyFile);
+Thread.Sleep(1100);
+history.Refresh();
+Equal("", Find(history, "", "きょうの"), "IME がファイルを消したら忘れる");
+Equal("^", History.Key("終わり。"), "文の終わりの後は、文の始め");
+Equal("^", History.Key("送った\n"), "改行の後も、文の始め");
+
+// 当たる確率 (scikit-learn と同じ値)
+var ranker = Ranker.Load();
+Equal("0.131", ranker.Score([-5.298317367, -5.298317367, 3.47506723, -1.472786392, -1.282753682, 2.397895273, -3.912023005, 0.0, 2.0, 2.0]).ToString("F3"), "決定木");
+Equal("0.057", ranker.Score([-2.491327218, -1.746977326, 1.840549633, -4.102507873, -3.84770304, 4.96284463, -5.857933154, 1.945910149, 4.0, 2.0]).ToString("F3"), "決定木");
+Equal("0.014", ranker.Score([-5.298317367, -1.805452796, 1.667706821, -5.932401206, -4.314204038, 5.429345629, -3.912023005, 0.0, 6.0, 1.0]).ToString("F3"), "決定木");
+Equal("0.007", ranker.Score([-5.298317367, -5.298317367, 4.131961426, -3.279784578, -2.995732274, 0.0, -3.912023005, 0.0, 3.0, 1.0]).ToString("F3"), "決定木");
 
 // 前の文章の範囲
 var window = new ContextWindow();

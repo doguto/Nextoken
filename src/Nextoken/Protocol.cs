@@ -11,6 +11,16 @@ internal sealed record Request(int Id, string Context, string Reading, int Count
 /// <param name="Count">これまでに確定した回数。</param>
 internal sealed record Phrase(string Text, string Reading, int Count = 1);
 
+/// <summary>IME が確定した文章の知らせ (1 行の JSON)。応答はしない。serve に --history を付けたときだけ覚える。</summary>
+internal sealed record Note(Learning? Learn = null, string? Forget = null);
+
+/// <param name="Before">確定する前の、カーソルの前の文章。</param>
+internal sealed record Learning(string Before, IReadOnlyList<LearnedClause> Clauses);
+
+/// <param name="Reading">読み (ひらがな)。分からなければ空。</param>
+/// <param name="Predicted">返した候補をそのまま確定したもの。読みは、返したときのものを使う。</param>
+internal sealed record LearnedClause(string Text, string Reading = "", bool Predicted = false);
+
 /// <summary>応答 (1 行の JSON)。やめた依頼には応答しない。</summary>
 internal sealed record Response(int Id, IReadOnlyList<Prediction> Predictions);
 
@@ -19,6 +29,7 @@ internal sealed record Ready(int Protocol);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Request))]
+[JsonSerializable(typeof(Note))]
 [JsonSerializable(typeof(Response))]
 [JsonSerializable(typeof(Ready))]
 internal sealed partial class ProtocolJson : JsonSerializerContext;

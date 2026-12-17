@@ -17,6 +17,8 @@ internal sealed class Server(Predictor predictor)
     // 待っている依頼は最新の 1 つだけ持つ。打つのが速いと、古い依頼の答えはもう要らない
     private readonly object _gate = new();
     private Request? _pending;
+    // 確定の知らせは捨てずに、次の依頼より先に済ませる
+    private readonly Queue<Note> _notes = [];
     private volatile bool _superseded;
     private bool _closed;
 
@@ -26,8 +28,14 @@ internal sealed class Server(Predictor predictor)
         writer.WriteLine(JsonSerializer.Serialize(new Ready(Protocol), Json.Ready));
         var reader = new Thread(() => Read(input)) { IsBackground = true };
         reader.Start();
-        while (Next() is { } request)
+        while (Next(out var notes) is var request && (request is not null || notes.Count > 0))
         {
+            foreach (var note in notes)
+            {
+                if (note.Learn is { } learning) predictor.Learn(learning);
+                if (note.Forget is { } text) predictor.Forget(text);
+            }
+            if (request is null) continue;
             var options = new PredictOptions(request.Count, request.MinConfidence);
             if (predictor.Predict(request.Context, request.Reading, options, () => _superseded, request.Phrases) is { } predictions)
                 writer.WriteLine(JsonSerializer.Serialize(new Response(request.Id, predictions), Json.Response));
@@ -52,19 +60,26 @@ internal sealed class Server(Predictor predictor)
         while (reader.ReadLine() is { } line)
         {
             Request? request = null;
+            Note? note = null;
             try
             {
-                request = JsonSerializer.Deserialize(line, Json.Request);
+                note = JsonSerializer.Deserialize(line, Json.Note);
+                if (note is { Learn: null, Forget: null }) request = JsonSerializer.Deserialize(line, Json.Request);
             }
             catch (JsonException)
             {
                 Console.Error.WriteLine("読めない依頼を無視しました");
             }
-            if (request is not { Context: not null, Reading: not null }) continue;
+            var valid = request is { Context: not null, Reading: not null };
+            if (!valid && note?.Learn is null && note?.Forget is null) continue;
             lock (_gate)
             {
-                _pending = request;
-                _superseded = true;
+                if (valid)
+                {
+                    _pending = request;
+                    _superseded = true;
+                }
+                else _notes.Enqueue(note!);
                 Monitor.Pulse(_gate);
             }
         }
@@ -75,13 +90,15 @@ internal sealed class Server(Predictor predictor)
         }
     }
 
-    private Request? Next()
+    private Request? Next(out List<Note> notes)
     {
         lock (_gate)
         {
-            while (_pending is null && !_closed) Monitor.Wait(_gate);
+            while (_pending is null && _notes.Count == 0 && !_closed) Monitor.Wait(_gate);
             var request = _pending;
             _pending = null;
+            notes = [.. _notes];
+            _notes.Clear();
             _superseded = false;
             return request;
         }

@@ -9,7 +9,7 @@ const string Usage = """
 
       setup [--llama フォルダー]      llama.cpp・モデル・辞書を用意する
       index                           読みの索引だけを作り直す
-      serve                           標準入出力で依頼を受ける (IME から起動する)
+      serve [--history ファイル]      標準入出力で依頼を受ける (IME から起動する)
       predict <前の文章> <読み>       1 回だけ予測する
       eval <cases.json> <out.json>    評価用の文章で予測する [--sentences 3] [--skip 1] [--confidence 0]
     """;
@@ -37,7 +37,7 @@ try
         case ["serve"]:
             // 打つ操作より優先しない
             using (var self = Process.GetCurrentProcess()) self.PriorityClass = ProcessPriorityClass.BelowNormal;
-            using (var model = Open()) new Server(new(model, TokenIndex.Load(files.Index))).Run(Console.OpenStandardInput(), Console.OpenStandardOutput());
+            using (var model = Open()) new Server(new(model, TokenIndex.Load(files.Index), options.TryGetValue("history", out var history) ? new(history) : null)).Run(Console.OpenStandardInput(), Console.OpenStandardOutput());
             return 0;
         case ["predict", var context, var reading]:
             using (var model = Open())
